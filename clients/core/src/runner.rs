@@ -235,6 +235,12 @@ pub fn run_with_output(
     }
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
+    // Real (non-fake) runs ask interactively on confirm.request when stdin is a
+    // terminal, and deny on timeout, EOF, invalid input or non-TTY. `--yes`
+    // remains exclusively for initial screen-sharing consent above.
+    if !a.fake {
+        c.set_confirm_handler(Box::new(crate::session::terminal_confirm));
+    }
     c.set_user_monitor(hooks.user_events);
     let created = c.start(Duration::from_secs(5))?;
     output(format!("session {} with {}", created.session, created.brain));
@@ -776,6 +782,18 @@ mod tests {
                 .private
                 .as_deref(),
             Some("FixtureApp")
+        );
+    }
+
+    #[test]
+    fn yes_flag_does_not_enable_auto_confirm_policy() {
+        let a = parse_args(&s(&["--fake", "--text", "hi", "--yes"])).unwrap();
+        assert!(a.yes, "--yes stays parsed for initial screen-sharing consent");
+        let cfg = ClientConfig::new("freefall-windows/0.3");
+        assert_eq!(
+            cfg.confirm,
+            crate::safety::ConfirmPolicy::Deny,
+            "confirm policy always defaults to Deny"
         );
     }
 }

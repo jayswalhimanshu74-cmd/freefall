@@ -114,6 +114,9 @@ BACKGROUND_OPENED = (
 # submits the field's form or does nothing; it presses no button).
 # "field" and "combobox": the roles the Rust clients (Windows, Linux) report.
 TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "field", "combobox"}
+# Elements that retain keyboard focus across clicks/presses without changing
+# keeps_app(): Windows UIA reports Notepad and web pages alike as 'document'.
+FOCUS_INPUT_ROLES = TEXT_ROLES | {"document"}
 
 
 def moves_focus(cmd: Command) -> bool:
@@ -960,7 +963,7 @@ class Brain:
                 # A text field keeps focus once clicked; a button may open a
                 # dialog whose default button takes it.
                 el = a.get("element") if v == "el_press" else (targets[0] if targets else None)
-                self._focus = el if el and el.get("role") in TEXT_ROLES else None
+                self._focus = el if el and el.get("role") in FOCUS_INPUT_ROLES else None
             else:
                 self._focus = None
         if v in ("click", "double"):

@@ -6,6 +6,8 @@
 //! client without UI, Esc twice stops everything.
 
 use std::collections::VecDeque;
+use std::io::{BufRead, IsTerminal, Write};
+use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -119,6 +121,155 @@ fn refusal_hint(events: &[plan::PlannedEvent]) -> Option<&'static str> {
     }
 }
 
+/// Callback that asks the user to confirm one `confirm.request`.
+/// Returns `true` only on an explicit approval; must default to `false`.
+pub type ConfirmHandler = Box<dyn FnMut(&ConfirmRequest) -> bool>;
+
+/// Upper bound on how long the terminal prompt waits for one answer.
+const MAX_CONFIRM_WAIT_S: f64 = 300.0;
+
+/// True only for an explicit `y` or `yes` (case-insensitive, trimmed).
+/// Empty input (Enter), `n`, `no`, or anything else returns `false`.
+pub fn is_explicit_yes(answer: &str) -> bool {
+    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+/// Sanitize an untrusted summary string for terminal output so control
+/// characters or ANSI escape sequences cannot spoof the confirmation prompt.
+fn sanitize_summary(summary: &str) -> String {
+    summary
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// Single-reader confirmation state.
+///
+/// Pure `std` Rust with the current workspace dependencies cannot cancel a
+/// blocking `stdin.read_line()` on timeout (neither `Win32_System_Console` nor
+/// a Unix `poll` crate is enabled). Keeping at most one reader thread prevents
+/// leaking a blocked thread on every timeout, and latching `poisoned = true`
+/// on timeout/EOF guarantees a late `y`/`yes` intended for an expired prompt
+/// can NEVER approve a later action.
+pub struct ConfirmState {
+    poisoned: bool,
+    ask_tx: Option<mpsc::SyncSender<mpsc::Sender<Option<String>>>>,
+}
+
+impl Default for ConfirmState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ConfirmState {
+    pub const fn new() -> Self {
+        Self {
+            poisoned: false,
+            ask_tx: None,
+        }
+    }
+
+    fn poison(&mut self) {
+        self.poisoned = true;
+        self.ask_tx = None;
+    }
+
+    /// Interactive confirmation with injectable terminal check, reader factory
+    /// and prompt writer. Defaults to denial (`false`) on non-interactive stdin,
+    /// non-finite/non-positive countdown, prior timeout/EOF, timeout, EOF, or
+    /// anything other than explicit `y`/`yes`.
+    pub fn confirm_with(
+        &mut self,
+        req: &ConfirmRequest,
+        is_terminal: bool,
+        start_reader: impl FnOnce() -> Box<dyn FnMut() -> Option<String> + Send>,
+        write_prompt: &mut dyn FnMut(&str),
+    ) -> bool {
+        if !is_terminal || !req.countdown_s.is_finite() || req.countdown_s <= 0.0 {
+            return false;
+        }
+        if self.poisoned {
+            write_prompt("\n[confirm] skipped: an earlier confirmation timed out or stdin closed; denied.\n");
+            return false;
+        }
+        if self.ask_tx.is_none() {
+            let mut read = start_reader();
+            let (ask_tx, ask_rx) = mpsc::sync_channel::<mpsc::Sender<Option<String>>>(1);
+            std::thread::spawn(move || {
+                while let Ok(reply_tx) = ask_rx.recv() {
+                    let line = read();
+                    let eof = line.is_none();
+                    let _ = reply_tx.send(line);
+                    if eof {
+                        break;
+                    }
+                }
+            });
+            self.ask_tx = Some(ask_tx);
+        }
+        let timeout_s = req.countdown_s.min(MAX_CONFIRM_WAIT_S);
+        let secs = timeout_s.ceil() as u64;
+        let summary = sanitize_summary(&req.summary);
+        let prompt = format!("\n[confirm] {summary} (expires in {secs} s). Allow? [y/N] ");
+        write_prompt(&prompt);
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let sent = self.ask_tx.as_ref().is_some_and(|tx| tx.try_send(reply_tx).is_ok());
+        if !sent {
+            self.poison();
+            return false;
+        }
+        match reply_rx.recv_timeout(Duration::from_secs_f64(timeout_s)) {
+            Ok(Some(line)) => is_explicit_yes(&line),
+            Ok(None) => {
+                self.poison();
+                false
+            }
+            Err(_) => {
+                self.poison();
+                write_prompt("\n[confirm] timed out; denied.\n");
+                false
+            }
+        }
+    }
+}
+
+/// Process-wide terminal confirmation state so repeated prompts share one
+/// reader thread and any timeout fails closed for subsequent prompts.
+static TERMINAL_READER: OnceLock<Mutex<ConfirmState>> = OnceLock::new();
+
+/// Terminal prompt for `confirm.request`: writes to stderr, reads one line
+/// from stdin via a single shared reader thread, requires explicit `y`/`yes`,
+/// and fails closed on non-TTY, EOF, invalid input, or timeout.
+pub fn terminal_confirm(req: &ConfirmRequest) -> bool {
+    let is_tty = std::io::stdin().is_terminal();
+    if !is_tty || !req.countdown_s.is_finite() || req.countdown_s <= 0.0 {
+        return false;
+    }
+    let state = TERMINAL_READER.get_or_init(|| Mutex::new(ConfirmState::new()));
+    let Ok(mut guard) = state.lock() else {
+        return false;
+    };
+    guard.confirm_with(
+        req,
+        is_tty,
+        || {
+            Box::new(|| {
+                let stdin = std::io::stdin();
+                let mut line = String::new();
+                match stdin.lock().read_line(&mut line) {
+                    Ok(0) | Err(_) => None,
+                    Ok(_) => Some(line),
+                }
+            })
+        },
+        &mut |msg| {
+            eprint!("{msg}");
+            let _ = std::io::stderr().flush();
+        },
+    )
+}
+
 pub struct Client<T: Transport> {
     pub cfg: ClientConfig,
     t: T,
@@ -144,6 +295,9 @@ pub struct Client<T: Transport> {
     /// brain messages and before every command, so takeover and Esc twice
     /// fire while a batch runs.
     monitor: Option<UserMonitor>,
+    /// Optional interactive confirmation handler for `confirm.request`.
+    /// When None, `cfg.confirm` applies (`ConfirmPolicy::Deny` by default).
+    confirm_handler: Option<ConfirmHandler>,
     /// Local-only notes (never sent to the brain or a model).
     pub log: Vec<String>,
     pub said: Vec<String>,
@@ -175,6 +329,7 @@ impl<T: Transport> Client<T> {
             finished: Vec::new(),
             stopped: false,
             monitor: None,
+            confirm_handler: None,
             log: Vec::new(),
             said: Vec::new(),
             labels: Vec::new(),
@@ -189,6 +344,10 @@ impl<T: Transport> Client<T> {
 
     pub fn stopped(&self) -> bool {
         self.stopped
+    }
+
+    pub fn set_confirm_handler(&mut self, handler: ConfirmHandler) {
+        self.confirm_handler = Some(handler);
     }
 
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
@@ -427,7 +586,13 @@ impl<T: Transport> Client<T> {
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
-                let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
+                let approved = if self.stopped {
+                    false
+                } else if let Some(handler) = self.confirm_handler.as_mut() {
+                    handler(r) && !self.stopped
+                } else {
+                    self.cfg.confirm == ConfirmPolicy::Approve
+                };
                 self.log.push(format!("confirm {:?}: {}", approved, r.summary));
                 self.send(
                     ev::CONFIRM_REPLY,
@@ -806,5 +971,226 @@ mod tests {
         assert_eq!(refusal_hint(&[]), None, "nothing to post");
         let mixed = [planned("click 1 1"), planned("press a")].concat();
         assert_eq!(refusal_hint(&mixed), None, "both families: no guess");
+    }
+
+    fn req(summary: &str, countdown_s: f64) -> ConfirmRequest {
+        ConfirmRequest {
+            confirm_id: "k_1".into(),
+            cmd_id: Some("c_1".into()),
+            summary: summary.into(),
+            countdown_s,
+        }
+    }
+
+    #[test]
+    fn confirm_requires_explicit_yes_and_displays_summary_and_countdown() {
+        for (answer, expected) in [
+            ("y\n", true),
+            ("Y\r\n", true),
+            ("yes\n", true),
+            ("  YES  \n", true),
+            ("\n", false),
+            ("", false),
+            ("n\n", false),
+            ("no\n", false),
+            ("yeah\n", false),
+            ("y please\n", false),
+        ] {
+            let mut state = ConfirmState::new();
+            let mut prompts = Vec::new();
+            let got = state.confirm_with(
+                &req("press return (document \"Text Editor\")", 45.0),
+                true,
+                move || Box::new(move || Some(answer.into())),
+                &mut |p| prompts.push(p.to_string()),
+            );
+            assert_eq!(got, expected, "answer={answer:?}");
+            let shown = prompts.join("");
+            assert!(shown.contains("press return (document \"Text Editor\")"), "{shown}");
+            assert!(shown.contains("45 s"), "{shown}");
+            assert!(shown.contains("[y/N]"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn confirm_reuses_one_reader_and_never_lets_late_answer_approve_later_action() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        // Reuse: multiple normal prompts spawn only one reader.
+        let spawns = Arc::new(AtomicUsize::new(0));
+        let mut answers = vec![Some("n\n".to_string()), Some("yes\n".to_string())].into_iter();
+        let mut state = ConfirmState::new();
+        let s1 = spawns.clone();
+        let r1 = state.confirm_with(
+            &req("first", 5.0),
+            true,
+            move || {
+                s1.fetch_add(1, Ordering::SeqCst);
+                Box::new(move || answers.next().flatten())
+            },
+            &mut |_| {},
+        );
+        assert!(!r1);
+        let s2 = spawns.clone();
+        let r2 = state.confirm_with(
+            &req("second", 5.0),
+            true,
+            move || {
+                s2.fetch_add(1, Ordering::SeqCst);
+                Box::new(|| Some("yes\n".into()))
+            },
+            &mut |_| {},
+        );
+        assert!(r2);
+        assert_eq!(spawns.load(Ordering::SeqCst), 1, "only one reader thread spawned");
+
+        // Timeout followed by a late "yes": must poison and deny later prompt.
+        let timeout_spawns = Arc::new(AtomicUsize::new(0));
+        let (unblock_tx, unblock_rx) = mpsc::channel::<()>();
+        let mut state = ConfirmState::new();
+        let mut prompts1 = Vec::new();
+        let ts = timeout_spawns.clone();
+        let start = Instant::now();
+        let first = state.confirm_with(
+            &req("delete file", 0.05),
+            true,
+            move || {
+                ts.fetch_add(1, Ordering::SeqCst);
+                let mut sent = false;
+                Box::new(move || {
+                    if !sent {
+                        sent = true;
+                        let _ = unblock_rx.recv();
+                        return Some("yes\n".into());
+                    }
+                    Some("yes\n".into())
+                })
+            },
+            &mut |p| prompts1.push(p.to_string()),
+        );
+        assert!(!first);
+        assert!(start.elapsed() < Duration::from_millis(400));
+        assert!(prompts1.join("").contains("timed out"), "{prompts1:?}");
+
+        // Release the late "yes" meant for the expired prompt.
+        let _ = unblock_tx.send(());
+
+        // Later confirmation MUST be denied immediately without spawning or reading.
+        let mut prompts2 = Vec::new();
+        let ts2 = timeout_spawns.clone();
+        let second = state.confirm_with(
+            &req("send email", 5.0),
+            true,
+            move || {
+                ts2.fetch_add(1, Ordering::SeqCst);
+                Box::new(|| Some("yes\n".into()))
+            },
+            &mut |p| prompts2.push(p.to_string()),
+        );
+        assert!(!second);
+        assert_eq!(timeout_spawns.load(Ordering::SeqCst), 1, "no second reader thread");
+        assert!(prompts2.join("").contains("timed out"), "{prompts2:?}");
+    }
+
+    #[test]
+    fn confirm_denies_on_non_tty_eof_and_bad_countdown() {
+        // Non-interactive stdin: denied without prompting or spawning.
+        let mut state = ConfirmState::new();
+        let mut prompts = Vec::new();
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = called.clone();
+        assert!(!state.confirm_with(
+            &req("send email", 10.0),
+            false,
+            move || {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Box::new(|| Some("yes\n".into()))
+            },
+            &mut |p| prompts.push(p.to_string()),
+        ));
+        assert!(prompts.is_empty());
+        assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Invalid / expired countdown: denied without prompting or poisoning.
+        for bad in [0.0, -5.0, f64::NAN, f64::INFINITY] {
+            let mut p = Vec::new();
+            assert!(
+                !state.confirm_with(
+                    &req("send email", bad),
+                    true,
+                    || Box::new(|| Some("yes\n".into())),
+                    &mut |s| p.push(s.to_string())
+                ),
+                "countdown={bad}"
+            );
+            assert!(p.is_empty());
+        }
+        assert!(!state.poisoned);
+
+        // EOF: denied and poisons subsequent prompts.
+        assert!(!state.confirm_with(&req("send email", 10.0), true, || Box::new(|| None), &mut |_| {}));
+        assert!(state.poisoned);
+        assert!(!state.confirm_with(
+            &req("later action", 10.0),
+            true,
+            || Box::new(|| Some("yes\n".into())),
+            &mut |_| {},
+        ));
+    }
+
+    #[test]
+    fn confirm_sanitizes_control_characters_in_summary() {
+        let mut state = ConfirmState::new();
+        let mut prompts = Vec::new();
+        let got = state.confirm_with(
+            &req("click\x1b[31m\r\nfake", 10.0),
+            true,
+            || Box::new(|| Some("n\n".into())),
+            &mut |p| prompts.push(p.to_string()),
+        );
+        assert!(!got);
+        let shown = prompts.join("");
+        assert!(!shown.contains('\x1b'), "{shown:?}");
+        assert!(!shown.contains('\r'), "{shown:?}");
+    }
+
+    #[test]
+    fn client_handle_uses_confirm_handler_and_denies_when_stopped_or_unset() {
+        use crate::fakes;
+        use crate::transport::mem_pair;
+
+        let run_case = |handler: Option<ConfirmHandler>, stopped: bool| -> (bool, bool) {
+            let (transport, mut brain) = mem_pair();
+            let mut c = Client::new(ClientConfig::new("freefall-windows/0.3"), transport, fakes::backends(None).0);
+            c.stopped = stopped;
+            if let Some(h) = handler {
+                c.set_confirm_handler(h);
+            }
+            c.handle(&BrainEvent::ConfirmRequest(req("press return", 15.0))).unwrap();
+            let msg = match brain.recv(Duration::from_secs(1)).unwrap().unwrap() {
+                Incoming::Text(t) => t,
+                other => panic!("{other:?}"),
+            };
+            let v: Value = serde_json::from_str(&msg).unwrap();
+            assert_eq!(v["type"], ev::CONFIRM_REPLY);
+            assert_eq!(v["data"]["confirm_id"], "k_1");
+            (v["data"]["approved"].as_bool().unwrap(), c.log.last().unwrap().contains("press return"))
+        };
+
+        // No handler: default ConfirmPolicy::Deny.
+        assert_eq!(run_case(None, false), (false, true));
+        // Handler approves when active.
+        assert_eq!(run_case(Some(Box::new(|_| true)), false), (true, true));
+        // Handler denies when user declines.
+        assert_eq!(run_case(Some(Box::new(|_| false)), false), (false, true));
+        // Stopped session: never calls handler, replies false.
+        assert_eq!(
+            run_case(
+                Some(Box::new(|_| panic!("handler must not run when stopped"))),
+                true
+            ),
+            (false, true)
+        );
     }
 }

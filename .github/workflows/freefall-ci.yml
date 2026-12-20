@@ -39,3 +39,10 @@ jobs:
           PYTHONPATH: src
           PYTHONDONTWRITEBYTECODE: '1'
 
+
+      - name: Upload Windows executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: freefall-windows-exe
+          path: clients/target/debug/freefall-windows.exe
+          if-no-files-found: error

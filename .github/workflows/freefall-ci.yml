@@ -31,10 +31,11 @@ jobs:
           python-version: '3.11'
 
       - name: Install test dependencies
-        run: python -m pip install pytest
+        run: python -m pip install pytest Pillow
 
       - name: Test document focus
         run: python -m pytest -v -o addopts="" tests/test_document_focus.py
         env:
           PYTHONPATH: src
           PYTHONDONTWRITEBYTECODE: '1'
+

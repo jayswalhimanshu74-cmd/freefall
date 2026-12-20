@@ -21,6 +21,13 @@ jobs:
         working-directory: clients
         run: cargo build --locked -p freefall-windows
 
+      - name: Upload Windows executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: freefall-windows-exe
+          path: clients/target/debug/freefall-windows.exe
+          if-no-files-found: error
+
   python-tests:
     runs-on: ubuntu-latest
     steps:
@@ -38,11 +45,3 @@ jobs:
         env:
           PYTHONPATH: src
           PYTHONDONTWRITEBYTECODE: '1'
-
-
-      - name: Upload Windows executable
-        uses: actions/upload-artifact@v4
-        with:
-          name: freefall-windows-exe
-          path: clients/target/debug/freefall-windows.exe
-          if-no-files-found: error
